@@ -1,0 +1,12 @@
+fastapi==0.168.3
+uvicorn[standard]==0.58.0
+python-dotenv
+pydantic>=2,<3
+
+langchain
+langchain-core
+langgraph
+langchain-groq
+langchain-tavily<0.2
+
+tenacity==9.2.1
