@@ -3,11 +3,11 @@ uvicorn[standard]==0.58.0
 python-dotenv
 pydantic>=2,<3
 
-langchain
-langchain-core
-langgraph
-langchain-groq
-langchain-tavily<0.2
+langchain==0.3.30
+langchain-core==0.3.86
+langgraph==1.0.1
+langchain-groq==0.3.8
+langchain-tavily==0.1.6
 
 tenacity==9.2.1
 requests
