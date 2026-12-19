@@ -1,51 +1,77 @@
 # WebFetch AI
 
-**Agent intelligent de recherche sur Internet** — recherche des informations sur le web, analyse plusieurs sources, vérifie ses propres résultats, et produit un rapport structuré et sourcé.
+**Agent intelligent de recherche sur Internet** qui cherche sur le web, analyse plusieurs sources, vérifie lui-même la fiabilité de sa réponse, et produit un rapport structuré et sourcé.
 
-Projet réalisé dans le cadre du module *IA avancée* (Projet 6 : *Agent intelligent de recherche sur Internet*).
+---
 
-## 1. Description et objectifs
+## 1. Contexte du projet
 
-Poser une question déclenche un agent multi-étapes qui :
+Ce projet est réalisé dans le cadre du module **IA avancée**, parmi la liste de projets proposés.
 
-1. **Planifie** — décompose les questions complexes en sous-questions (si besoin).
-2. **Recherche** — interroge le web (Tavily) sur la question et ses sous-questions, dédoublonne les sources.
-3. **Rédige** — synthétise un rapport structuré en français, avec citations `[S1]`, `[S2]`...
-4. **Vérifie** — deux contrôles indépendants évaluent le rapport : un second passage du LLM (affirmations non soutenues, citations incorrectes, confusions entre sources) **et** un contrôle déterministe des chiffres cités (voir §2).
-5. **Corrige** — si l'un des deux contrôles échoue, le rapport est réécrit en tenant compte des problèmes signalés (jusqu'à 2 corrections), avant d'être présenté comme définitif.
+**Projet choisi : Projet 6 — Agent intelligent de recherche sur Internet**
 
-L'objectif : produire des rapports de recherche fiables, où chaque affirmation peut être retracée à une source, et où une supervision automatique (pas seulement un second avis du même type de modèle) réduit le risque d'erreurs factuelles.
+> *"Créer un agent capable de rechercher des informations, analyser plusieurs sources, vérifier les résultats et produire un rapport."*
+> Technologies demandées : **LangGraph, LangChain, outils de recherche, LLM.**
 
-## 2. Architecture et technologies
+Ce sujet a été choisi parce qu'il correspond exactement à un problème concret et actuel de l'IA appliquée : un simple appel à un LLM ne garantit ni la fraîcheur de l'information (les modèles ont une date de coupure), ni son exactitude (un LLM peut inventer des chiffres avec assurance). L'objectif ici n'était pas de construire "un chatbot de plus", mais un agent qui :
+
+- va chercher l'information là où elle existe réellement (le web, via Tavily),
+- compare plusieurs sources avant de conclure,
+- **se vérifie lui-même** avant de rendre sa réponse définitive, avec deux mécanismes différents (voir §5),
+- et le dit honnêtement quand il n'est pas sûr, plutôt que d'inventer une validation de façade.
+
+## 2. Architecture
 
 ```
-[Frontend React] --HTTP--> [Backend FastAPI] --> [LangGraph : planner -> recherche -> rédaction -> vérification]
-                                                         |              |            |
-                                                      Groq (LLM)    Tavily (web)   Groq (LLM)
+                 ┌─────────────────────┐        HTTP         ┌──────────────────────┐
+                 │  Frontend React/TS  │ ──────────────────▶ │   Backend FastAPI     │
+                 │  (interface carnet) │ ◀────────────────── │   endpoint /ask        │
+                 └─────────────────────┘                     └──────────┬────────────┘
+                                                                          │
+                                                                          ▼
+                                                        ┌──────────────────────────────┐
+                                                        │   Agent LangGraph             │
+                                                        │                               │
+                                                        │  Planner → Recherche → Writer │
+                                                        │              ↓          ↓     │
+                                                        │           Tavily      Groq    │
+                                                        │                          ↓     │
+                                                        │                       Critic   │
+                                                        │                          ↓     │
+                                                        │              (corrige si besoin)│
+                                                        └──────────────────────────────┘
 ```
 
-| Composant | Technologie | Rôle |
+| Couche | Technologie | Rôle |
 |---|---|---|
-| Orchestration de l'agent | **LangGraph** | Machine à états : planificateur → recherche → rédacteur → vérificateur, avec boucle de correction conditionnelle |
-| Intégration LLM | **LangChain** (`langchain-groq`) | Wrapper `ChatGroq`, sorties structurées (`with_structured_output`) pour le plan et la vérification |
-| LLM | **Groq API** (`openai/gpt-oss-20b`) | Génération du plan, rédaction du rapport, vérification |
-| Outil de recherche | **Tavily** (`langchain-tavily`) | Recherche web multi-requêtes |
-| Fiabilité réseau | **Tenacity** | Retry/backoff sur les erreurs transitoires uniquement (Groq et Tavily), jamais sur une clé invalide |
-| **Supervision d'exactitude (déterministe)** | `fact_guard.py` | Vérifie que chaque pourcentage cité dans le rapport apparaît réellement dans au moins une source — détecte les statistiques inventées qu'un second LLM pourrait valider par erreur |
-| **Observabilité** | **Langfuse** (optionnel) | Trace chaque nœud LangGraph (latence, entrées/sorties) ; inactif sans clé configurée, aucune dépendance bloquante |
-| Backend | **FastAPI** | Expose `/ask` (et `/health`) |
-| Frontend | **React + TypeScript + Vite** | Interface "carnet de recherche" (CSS pur, sans framework UI) |
-| Rendu du rapport | `marked` + `DOMPurify` | Rendu Markdown sécurisé (le contenu web récupéré n'est jamais injecté comme HTML de confiance) |
-| Tests | **pytest** | 30 tests unitaires et d'intégration (API mockée, routage, planificateur, vérification, supervision numérique) |
-| CI | **GitHub Actions** | Tests backend + lint/build frontend à chaque push |
+| Orchestration | **LangGraph** | Machine à états qui enchaîne les 4 étapes de l'agent, avec une boucle de correction conditionnelle |
+| Intégration LLM et outils | **LangChain** (`langchain-core`, `langchain-groq`, `langchain-tavily`) | Standardise les appels au LLM (messages, sorties structurées) et à l'outil de recherche |
+| LLM | **Groq API** (`openai/gpt-oss-20b`) | Génère le plan, rédige le rapport, vérifie le rapport |
+| Outil de recherche | **Tavily** | Recherche web, plusieurs requêtes par question |
+| Supervision déterministe | `fact_guard.py` (code maison) | Vérifie par calcul, pas par IA, que chaque pourcentage cité existe réellement dans une source |
+| Fiabilité réseau | **Tenacity** | Retry automatique sur les pannes réseau transitoires uniquement |
+| Backend | **FastAPI** | Expose l'API (`/ask`, `/health`) |
+| Frontend | **React + TypeScript + Vite** | Interface "carnet de recherche" avec mascotte, sans framework UI générique |
+| Tests | **pytest** | 30 tests automatisés |
+| CI | **GitHub Actions** | Tests + build exécutés automatiquement à chaque envoi sur GitHub |
 
-### Pourquoi deux contrôles de vérification séparés ?
+## 3. Fonctionnement — ce qui se passe quand on pose une question
 
-Le rédacteur et le vérificateur LLM sont deux appels distincts avec des instructions différentes : le vérificateur ne voit que le rapport final et les sources, et doit juger s'il existe une affirmation non soutenue. Mais un LLM qui évalue la sortie d'un autre LLM peut être trompé par une statistique inventée qui *a l'air* plausible. `fact_guard.py` ajoute un second contrôle, non négociable : il extrait chaque pourcentage cité dans le rapport et vérifie, par simple correspondance textuelle, qu'il apparaît effectivement dans au moins une source récupérée. Un chiffre absent des sources invalide le rapport, **même si le LLM vérificateur l'a approuvé**.
+Une question envoyée à `/ask` traverse 4 étapes dans l'ordre, avec une possibilité de boucle :
 
-**Bug réel trouvé et corrigé pendant le développement** : la vérification LLM échouait systématiquement sur certains rapports longs avec l'erreur Groq *"Tool choice is required, but model did not call a tool"*. La cause : `ChatGroq.with_structured_output()` utilise par défaut le mode *tool-calling forcé* (`method="function_calling"`), que le modèle n'invoquait pas de façon fiable sur des réponses longues. Passer explicitement à `method="json_schema"` (mode de sortie structurée natif de Groq) a résolu le problème — reproduit, corrigé, et verrouillé par un test de non-régression (`test_invoke_structured_uses_json_schema_mode`).
+1. **Planificateur (`planner_node`)** — si la question est complexe (ex. "compare...", "analyse..."), elle est découpée en sous-questions par le LLM. Si elle est simple, cette étape est ignorée pour ne pas gaspiller un appel inutile.
 
-## 3. Installation et exécution
+2. **Recherche (`search_node`)** — la question originale et ses éventuelles sous-questions sont envoyées à Tavily. Les résultats de toutes les requêtes sont fusionnés et dédoublonnés par URL.
+
+3. **Rédaction (`writer_node`)** — le LLM rédige un rapport structuré en français à partir **uniquement** des sources trouvées, avec des citations `[S1]`, `[S2]`... Il lui est explicitement interdit d'inventer un fait absent des sources.
+
+4. **Vérification (`critic_node`)** — **deux contrôles indépendants** évaluent le rapport :
+   - un second appel LLM, qui rejoue le rôle de relecteur critique,
+   - un contrôle numérique déterministe (`fact_guard.py`) qui ne fait aucune confiance au jugement du LLM.
+
+   Si **l'un des deux** échoue, le rapport repart en étape 3 avec les problèmes signalés, pour correction — jusqu'à 2 fois. Si après 2 corrections le problème persiste, le rapport final est quand même renvoyé, mais avec le statut de vérification marqué comme non validé, **jamais maquillé en succès**.
+
+## 4. Installation et exécution
 
 ### Prérequis
 - Python 3.11+
@@ -70,8 +96,6 @@ GROQ_MODEL=openai/gpt-oss-20b
 TAVILY_API_KEY=ta_cle_tavily
 ```
 
-`LANGFUSE_PUBLIC_KEY`/`LANGFUSE_SECRET_KEY` sont optionnelles (voir `.env.example`) : laissées vides, aucune trace n'est envoyée nulle part.
-
 Lancer le serveur :
 
 ```bash
@@ -87,7 +111,7 @@ npm install
 npm run dev
 ```
 
-Ouvrir `http://localhost:5173` (ou le port affiché). Le serveur de développement redirige automatiquement `/api/*` vers le backend sur le port 8020.
+Ouvrir l'adresse affichée (`http://localhost:5173` ou similaire). Le serveur de développement redirige automatiquement `/api/*` vers le backend sur le port 8020.
 
 ### Tests
 
@@ -96,44 +120,68 @@ pip install pytest httpx
 pytest tests/ -v
 ```
 
-## 4. Exemple d'utilisation
+## 5. Captures d'écran — fonctionnement réel
 
-1. Poser une question, par exemple : *"Quels sont les derniers modèles de langage sortis en 2026 ?"*
-2. L'agent recherche sur le web, rédige un rapport structuré avec tableaux et citations, puis l'évalue automatiquement.
-3. Le rapport final affiche : les sources utilisées, le nombre de corrections effectuées, le statut de vérification (validé / problèmes signalés), et permet de copier ou d'exporter le rapport en Markdown.
+### a) Page d'accueil
 
-## 5. Captures d'écran
-
-**Accueil**
+Interface volontairement minimale : une question, un bouton, pas de menu technique.
 
 ![Accueil](screenshot_accueil.png)
 
-**Résultat d'une recherche (extrait)**
+### b) Résultat d'une recherche réelle
 
-![Résultat](screenshot_resultat.png)
+Question posée : *"Quel pourcentage des entreprises françaises utilisent déjà l'IA générative en 2026 ?"*
 
-Le rapport complet généré pour cette question inclut une analyse croisée des sources (tableau de divergences entre sources), une synthèse chronologique, et des recommandations — voir `screenshot_resultat_complet.png` pour le rapport entier.
+L'agent a cherché sur le web, trouvé 3 sources, et produit un rapport structuré en tableau avec citations — **sans aucune intervention humaine** entre la question et la réponse.
 
-## 6. Preuves de fiabilité concrètes (pas des affirmations)
+![Résultat de recherche](screenshot_resultat.png)
 
-Chaque point ci-dessous est reproductible avec `pytest tests/ -v` (30/30 verts) — aucun n'est une promesse non vérifiée.
+### c) Preuve de vérification — pas juste un badge décoratif
 
-**a) `fact_guard.py` détecte réellement la réutilisation frauduleuse d'un chiffre.**
-Scénario testé (`test_reused_value_for_an_unrelated_claim_is_caught`) : un rapport cite "20 %" pour un premier fait réellement sourcé, puis réutilise le même "20 %" pour un second fait totalement différent et non sourcé. Une première version du contrôle (qui vérifiait juste "ce chiffre existe-t-il quelque part dans une source") laissait passer les deux. La version actuelle compare le contexte lexical autour de chaque occurrence et ne valide que la première : `checked_claims == 2, issues == 1`.
+En bas du même rapport : le statut de vérification réel renvoyé par l'agent, avec le détail des sources effectivement utilisées (cliquables, avec leur contenu brut affiché pour audit).
 
-**b) Un vrai bug a été trouvé, reproduit, corrigé, puis verrouillé par un test.**
-La vérification LLM échouait avec l'erreur Groq *"Tool choice is required, but model did not call a tool"*. Cause identifiée : `ChatGroq.with_structured_output()` utilise par défaut le mode tool-calling forcé, que le modèle n'honore pas toujours sur un prompt long. Corrigé en passant à `method="json_schema"`. Reproduit deux fois avant le correctif, confirmé deux fois après, et `test_invoke_structured_uses_json_schema_mode` empêche toute régression silencieuse si quelqu'un retire ce paramètre plus tard.
+![Vérification et sources](screenshot_fiabilite.png)
 
-**c) Le contrôle numérique a été calibré sur de vrais rapports générés, pas seulement sur des exemples inventés.**
-Testé en conditions réelles contre un rapport Groq authentique sur l'adoption de l'IA générative (6 à 11 pourcentages cités selon les runs) : la première version du contrôle a produit un faux positif sur une phrase qui *reformulait* un chiffre déjà validé ailleurs dans le même rapport, plutôt que d'inventer un fait. Compromis assumé et documenté dans le code (`fact_guard.py`, fonction `_claims_with_context`) : élargir le contexte réglait ce faux positif mais rouvrait exactement la faille du point (a). Le code garde donc la version la plus stricte des deux, au prix d'un signal "non validé" occasionnel sur une reformulation honnête plutôt que du risque inverse (laisser passer une fabrication). Documenté par un test dédié (`test_same_fact_restated_in_a_sentence_without_anchor_words`) qui encode explicitement ce compromis au lieu de le cacher.
+Sur cet exemple : **12 chiffres cités ont été contrôlés un par un** contre les sources récupérées, le rapport a été **validé** (score 1.00/1), et les 3 sources réelles sont listées avec leurs URL. Rien de tout cela n'est simulé — c'est le résultat exact de l'exécution capturée.
 
-**d) La CI est verte sur GitHub, pas seulement en local.**
-Deux échecs réels de CI ont été corrigés avant d'y arriver : un conflit de versions de dépendances qui ne se reproduisait qu'avec un environnement vierge (figé via `pip freeze` depuis un environnement confirmé fonctionnel), et 4 tests qui passaient en local uniquement parce que ma machine avait une vraie clé Groq dans `.env` — corrigés en isolant complètement la construction du client LLM dans les tests concernés.
+## 6. Fiabilité — preuves concrètes, pas des affirmations
+
+C'est le cœur de ce qui différencie cet agent d'un simple "appel LLM + affichage". Chaque point ci-dessous est reproductible avec `pytest tests/ -v` (**30/30 tests verts**).
+
+### a) Deux contrôles de vérification indépendants, pas un seul
+
+Le rédacteur et le vérificateur LLM utilisent le même type de modèle — un LLM qui évalue un autre LLM peut être trompé par une statistique inventée mais plausible. `fact_guard.py` ajoute un contrôle qui **ne dépend d'aucune IA** : il extrait chaque pourcentage cité dans le rapport et vérifie, par comparaison de texte, qu'il apparaît réellement dans une source, **avec un contexte cohérent** (pas juste le chiffre isolé — voir point suivant).
+
+### b) Un vrai bug de sécurité du contrôle a été trouvé et corrigé
+
+Première version du contrôle : il vérifiait seulement "ce chiffre existe-t-il quelque part dans une source". Test de résistance (`test_reused_value_for_an_unrelated_claim_is_caught`) : un rapport cite "20 %" pour un fait réel et sourcé, puis réutilise le même "20 %" pour un **second fait totalement différent et non sourcé**. La première version laissait passer les deux. Corrigé en comparant aussi le contexte autour du chiffre (quels mots l'entourent), pas seulement sa valeur brute.
+
+### c) Le contrôle a été calibré sur un vrai rapport généré, pas sur des exemples inventés
+
+Testé contre un rapport réellement généré par Groq (celui de la capture §5c). Une version intermédiaire du correctif ci-dessus a produit un faux positif sur une phrase qui *reformulait* un chiffre déjà validé ailleurs dans le même rapport. Plutôt que de cacher ce compromis, il est documenté directement dans le code (`fact_guard.py`) et encodé comme test explicite (`test_same_fact_restated_in_a_sentence_without_anchor_words`) : la version retenue préfère occasionnellement signaler une reformulation honnête que de laisser passer une fabrication.
+
+### d) Un vrai bug d'intégration a été trouvé, reproduit et corrigé
+
+La vérification LLM échouait systématiquement sur certains rapports avec l'erreur Groq *"Tool choice is required, but model did not call a tool"*. Cause identifiée : `ChatGroq.with_structured_output()` force par défaut un mode d'appel d'outil que le modèle n'honore pas toujours sur un prompt long. Corrigé en passant au mode `json_schema` natif de Groq, reproduit et corrigé, puis verrouillé par un test de non-régression.
+
+### e) La CI est verte sur GitHub, pas seulement "ça marche chez moi"
+
+Deux échecs réels de CI ont été rencontrés et corrigés avant d'y arriver : un conflit de versions de dépendances qui ne se reproduisait que dans un environnement vierge, et des tests qui passaient en local uniquement parce que la machine de développement avait une vraie clé API dans son `.env` — invisibles tant que le code n'avait pas été testé dans les conditions exactes de la CI (sans aucune clé).
 
 ## 7. Limites connues
 
-- Le contrôle déterministe (`fact_guard.py`) ne vérifie que les **pourcentages** cités (symbole `%` ou "pour cent" en chiffres) — un nombre absolu inventé (ex. "1,2 milliard d'utilisateurs") ou un pourcentage entièrement écrit en lettres ("soixante-dix pour cent") n'est pas détecté par ce contrôle ; seul le vérificateur LLM peut alors le signaler.
-- Comme expliqué au §6c, une reformulation honnête d'un chiffre déjà validé peut occasionnellement déclencher une correction inutile — compromis délibéré en faveur de la détection de fabrication plutôt que du silence.
+- Le contrôle déterministe ne vérifie que les **pourcentages** — un nombre absolu inventé (ex. "1,2 milliard d'utilisateurs") n'est pas couvert par ce contrôle, seul le vérificateur LLM peut alors le signaler.
+- Comme expliqué au §6c, une reformulation honnête d'un chiffre déjà validé peut occasionnellement déclencher une correction inutile — compromis assumé en faveur de la détection de fabrication.
 - Dépend de la disponibilité et des quotas des API Groq et Tavily.
 - Pas de persistance : l'historique des recherches est conservé uniquement côté navigateur, pour la session en cours.
 - Pas d'authentification ni de limitation de débit sur l'API — acceptable pour un usage local/démo, à ajouter avant toute exposition publique. Une limite de longueur de question (2000 caractères) borne au moins le coût d'une seule requête.
+
+## 8. Perspectives
+
+Pistes d'amélioration identifiées mais hors du périmètre de ce projet :
+
+- **Étendre le contrôle numérique** aux nombres absolus et aux dates, pas seulement aux pourcentages.
+- **Mémoire inter-sessions** : actuellement l'historique des recherches disparaît à la fermeture du navigateur ; une persistance légère (ex. base de données locale) permettrait de retrouver ses recherches passées.
+- **Authentification et limitation de débit** avant tout déploiement public, pour éviter qu'un usage non contrôlé n'épuise le quota des API.
+- **Observabilité en production** : le projet intègre déjà un point d'ancrage Langfuse (`tracing.py`), prêt à l'emploi dès qu'une clé est configurée, pour analyser les coûts et les latences réelles une fois déployé.
+- **Comparaison multi-modèles** : évaluer si un autre modèle Groq (ou un second fournisseur) améliore le taux de validation du rapport dès la première tentative, réduisant le nombre de corrections nécessaires.
