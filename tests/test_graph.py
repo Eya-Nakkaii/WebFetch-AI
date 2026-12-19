@@ -88,6 +88,11 @@ def test_critic_node_retries_with_simpler_prompt_after_failure(monkeypatch):
             raise RuntimeError("BadRequestError")
         return FakeResult()
 
+    # _llm() constructs a real ChatGroq, which requires GROQ_API_KEY *at
+    # construction time* even though nothing in this test ever calls Groq -
+    # critic_node evaluates _llm() as an argument to _invoke_structured, so
+    # it runs before the mock below ever gets a chance to intercept.
+    monkeypatch.setattr(graph, "_llm", lambda: object())
     monkeypatch.setattr(graph, "_invoke_structured", fake_invoke_structured)
 
     state = {
@@ -106,6 +111,7 @@ def test_critic_node_reports_error_after_exhausting_attempts(monkeypatch):
     def always_fail(llm, schema, messages):
         raise RuntimeError("BadRequestError")
 
+    monkeypatch.setattr(graph, "_llm", lambda: object())
     monkeypatch.setattr(graph, "_invoke_structured", always_fail)
 
     state = {
@@ -129,6 +135,7 @@ def test_critic_node_rejects_report_with_ungrounded_percentage(monkeypatch):
         score = 0.95
         issues = []
 
+    monkeypatch.setattr(graph, "_llm", lambda: object())
     monkeypatch.setattr(graph, "_invoke_structured", lambda llm, schema, messages: FakeResult())
 
     state = {
@@ -192,6 +199,7 @@ def test_writer_node_keeps_revision_count_at_zero_on_first_draft(monkeypatch):
     class FakeResponse:
         content = "premier rapport"
 
+    monkeypatch.setattr(graph, "_llm", lambda: object())
     monkeypatch.setattr(graph, "_invoke", lambda llm, messages: FakeResponse())
 
     state = {
@@ -211,6 +219,7 @@ def test_writer_node_increments_revision_count_on_correction(monkeypatch):
     class FakeResponse:
         content = "rapport corrige"
 
+    monkeypatch.setattr(graph, "_llm", lambda: object())
     monkeypatch.setattr(graph, "_invoke", lambda llm, messages: FakeResponse())
 
     state = {
