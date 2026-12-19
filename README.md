@@ -11,10 +11,10 @@ Poser une question déclenche un agent multi-étapes qui :
 1. **Planifie** — décompose les questions complexes en sous-questions (si besoin).
 2. **Recherche** — interroge le web (Tavily) sur la question et ses sous-questions, dédoublonne les sources.
 3. **Rédige** — synthétise un rapport structuré en français, avec citations `[S1]`, `[S2]`...
-4. **Vérifie** — un second passage du LLM évalue le rapport par rapport aux sources (affirmations non soutenues, citations incorrectes, confusions entre sources).
-5. **Corrige** — si la vérification échoue, le rapport est réécrit en tenant compte des problèmes signalés (jusqu'à 2 corrections), avant d'être présenté comme définitif.
+4. **Vérifie** — deux contrôles indépendants évaluent le rapport : un second passage du LLM (affirmations non soutenues, citations incorrectes, confusions entre sources) **et** un contrôle déterministe des chiffres cités (voir §2).
+5. **Corrige** — si l'un des deux contrôles échoue, le rapport est réécrit en tenant compte des problèmes signalés (jusqu'à 2 corrections), avant d'être présenté comme définitif.
 
-L'objectif : produire des rapports de recherche fiables, où chaque affirmation peut être retracée à une source, et où une étape de vérification automatique réduit le risque d'erreurs factuelles plutôt que de faire confiance aveuglément à la première réponse du modèle.
+L'objectif : produire des rapports de recherche fiables, où chaque affirmation peut être retracée à une source, et où une supervision automatique (pas seulement un second avis du même type de modèle) réduit le risque d'erreurs factuelles.
 
 ## 2. Architecture et technologies
 
@@ -30,15 +30,20 @@ L'objectif : produire des rapports de recherche fiables, où chaque affirmation 
 | Intégration LLM | **LangChain** (`langchain-groq`) | Wrapper `ChatGroq`, sorties structurées (`with_structured_output`) pour le plan et la vérification |
 | LLM | **Groq API** (`openai/gpt-oss-20b`) | Génération du plan, rédaction du rapport, vérification |
 | Outil de recherche | **Tavily** (`langchain-tavily`) | Recherche web multi-requêtes |
-| Fiabilité réseau | **Tenacity** | Retry/backoff sur les erreurs transitoires uniquement (jamais sur une clé invalide) |
+| Fiabilité réseau | **Tenacity** | Retry/backoff sur les erreurs transitoires uniquement (Groq et Tavily), jamais sur une clé invalide |
+| **Supervision d'exactitude (déterministe)** | `fact_guard.py` | Vérifie que chaque pourcentage cité dans le rapport apparaît réellement dans au moins une source — détecte les statistiques inventées qu'un second LLM pourrait valider par erreur |
+| **Observabilité** | **Langfuse** (optionnel) | Trace chaque nœud LangGraph (latence, entrées/sorties) ; inactif sans clé configurée, aucune dépendance bloquante |
 | Backend | **FastAPI** | Expose `/ask` (et `/health`) |
 | Frontend | **React + TypeScript + Vite** | Interface "carnet de recherche" (CSS pur, sans framework UI) |
 | Rendu du rapport | `marked` + `DOMPurify` | Rendu Markdown sécurisé (le contenu web récupéré n'est jamais injecté comme HTML de confiance) |
-| Tests | **pytest** | Tests unitaires et d'intégration (API mockée, logique de routage et de vérification) |
+| Tests | **pytest** | 23 tests unitaires et d'intégration (API mockée, routage, vérification, supervision numérique) |
+| CI | **GitHub Actions** | Tests backend + lint/build frontend à chaque push |
 
-### Pourquoi une étape de vérification séparée ?
+### Pourquoi deux contrôles de vérification séparés ?
 
-Le rédacteur et le vérificateur sont deux appels LLM distincts avec des instructions différentes. Le vérificateur ne voit que le rapport final et les sources, et doit juger s'il existe une affirmation non soutenue — ce qui l'oblige à comparer plutôt qu'à simplement "faire confiance" au premier texte généré. Si la vérification échoue deux fois de suite (schéma de sortie trop complexe pour le modèle sur un rapport très long), le pipeline le signale honnêtement au lieu d'inventer un faux verdict de validation.
+Le rédacteur et le vérificateur LLM sont deux appels distincts avec des instructions différentes : le vérificateur ne voit que le rapport final et les sources, et doit juger s'il existe une affirmation non soutenue. Mais un LLM qui évalue la sortie d'un autre LLM peut être trompé par une statistique inventée qui *a l'air* plausible. `fact_guard.py` ajoute un second contrôle, non négociable : il extrait chaque pourcentage cité dans le rapport et vérifie, par simple correspondance textuelle, qu'il apparaît effectivement dans au moins une source récupérée. Un chiffre absent des sources invalide le rapport, **même si le LLM vérificateur l'a approuvé**.
+
+**Bug réel trouvé et corrigé pendant le développement** : la vérification LLM échouait systématiquement sur certains rapports longs avec l'erreur Groq *"Tool choice is required, but model did not call a tool"*. La cause : `ChatGroq.with_structured_output()` utilise par défaut le mode *tool-calling forcé* (`method="function_calling"`), que le modèle n'invoquait pas de façon fiable sur des réponses longues. Passer explicitement à `method="json_schema"` (mode de sortie structurée natif de Groq) a résolu le problème — reproduit, corrigé, et verrouillé par un test de non-régression (`test_invoke_structured_uses_json_schema_mode`).
 
 ## 3. Installation et exécution
 
@@ -64,6 +69,8 @@ GROQ_API_KEY=ta_cle_groq
 GROQ_MODEL=openai/gpt-oss-20b
 TAVILY_API_KEY=ta_cle_tavily
 ```
+
+`LANGFUSE_PUBLIC_KEY`/`LANGFUSE_SECRET_KEY` sont optionnelles (voir `.env.example`) : laissées vides, aucune trace n'est envoyée nulle part.
 
 Lancer le serveur :
 
@@ -109,6 +116,7 @@ Le rapport complet généré pour cette question inclut une analyse croisée des
 
 ## 6. Limites connues
 
-- La vérification peut occasionnellement échouer sur des rapports très longs et complexes (sortie structurée refusée par le modèle) ; le pipeline le signale alors clairement au lieu de masquer l'échec, et le rapport reste néanmoins disponible.
+- Le contrôle déterministe (`fact_guard.py`) ne vérifie que les **pourcentages** cités — un nombre absolu inventé (ex. "1,2 milliard d'utilisateurs") n'est pas détecté par ce contrôle, seul le vérificateur LLM peut le signaler.
 - Dépend de la disponibilité et des quotas des API Groq et Tavily.
 - Pas de persistance : l'historique des recherches est conservé uniquement côté navigateur, pour la session en cours.
+- Pas d'authentification ni de limitation de débit sur l'API — acceptable pour un usage local/démo, à ajouter avant toute exposition publique.

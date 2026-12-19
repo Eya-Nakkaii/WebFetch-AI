@@ -68,11 +68,15 @@ export function AnswerSheet({ result, onNewSearch }: AnswerSheetProps) {
 
       <div className={`critic-banner critic-banner--${tone}`}>
         <p>{verificationMessage}</p>
-        {result.verification_score !== null && (
-          <div className="stat-row">
+        <div className="stat-row">
+          {result.verification_score !== null && (
             <span className="stat-badge">Score : {result.verification_score.toFixed(2)} / 1</span>
-          </div>
-        )}
+          )}
+          <span className="stat-badge">
+            Chiffres contrôlés : {result.numeric_checked_claims}
+            {result.numeric_checked_claims === 0 ? " (aucun pourcentage dans ce rapport)" : ""}
+          </span>
+        </div>
         {result.verification_issues.length > 0 && (
           <ul>
             {result.verification_issues.map((issue, i) => (

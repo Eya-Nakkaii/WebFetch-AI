@@ -6,6 +6,30 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "backend"))
 import graph
 
 
+def test_invoke_structured_uses_json_schema_mode(monkeypatch):
+    # Regression test: ChatGroq.with_structured_output() defaults to
+    # method="function_calling" (forced tool-calling). A real run against
+    # a long verification prompt failed with "Tool choice is required, but
+    # model did not call a tool" under that default - the model answered
+    # in plain text instead of invoking the tool. method="json_schema"
+    # (Groq's native structured-output mode) did not reproduce it.
+    captured = {}
+
+    class FakeStructuredRunnable:
+        def invoke(self, messages):
+            return "ok"
+
+    class FakeLLM:
+        def with_structured_output(self, schema, method=None, **kwargs):
+            captured["method"] = method
+            return FakeStructuredRunnable()
+
+    result = graph._invoke_structured(FakeLLM(), object, [])
+
+    assert captured["method"] == "json_schema"
+    assert result == "ok"
+
+
 def test_needs_planning_detects_comparison_questions():
     assert graph._needs_planning("Compare les deux approches en detail.")
 
@@ -93,3 +117,109 @@ def test_critic_node_reports_error_after_exhausting_attempts(monkeypatch):
 
     assert result["verification_status"] == "error"
     assert result["verification_valid"] is None
+
+
+def test_critic_node_rejects_report_with_ungrounded_percentage(monkeypatch):
+    # The LLM critic alone could be fooled into approving a fabricated
+    # statistic; check_numeric_grounding is a deterministic second signal
+    # that cannot be talked out of flagging a number that is not in any
+    # source, regardless of what the LLM verdict says.
+    class FakeResult:
+        is_valid = True
+        score = 0.95
+        issues = []
+
+    monkeypatch.setattr(graph, "_invoke_structured", lambda llm, schema, messages: FakeResult())
+
+    state = {
+        "question": "Q",
+        "draft_report": "70% des entreprises ont adopte cette technologie.",
+        "sources": [{"title": "t", "url": "http://x", "content": "aucune statistique citee"}],
+    }
+    result = graph.critic_node(state)
+
+    assert result["verification_valid"] is False
+    assert result["numeric_checked_claims"] == 1
+    assert len(result["numeric_issues"]) == 1
+
+
+def test_search_node_deduplicates_sources_across_queries(monkeypatch):
+    monkeypatch.setattr(graph, "TavilySearch", lambda **kwargs: object())
+
+    responses = {
+        "question principale": {
+            "results": [
+                {"title": "A", "url": "http://x.com/a", "content": "contenu a"},
+                {"title": "B", "url": "http://x.com/b", "content": "contenu b"},
+            ]
+        },
+        "sous question": {
+            "results": [
+                {"title": "B bis", "url": "http://x.com/b", "content": "contenu b bis"},
+                {"title": "C", "url": "http://x.com/c", "content": "contenu c"},
+            ]
+        },
+    }
+    monkeypatch.setattr(graph, "_search", lambda tool, query: responses[query])
+
+    state = {"question": "question principale", "sub_questions": ["sous question"]}
+    result = graph.search_node(state)
+
+    urls = [source["url"] for source in result["sources"]]
+    assert urls == ["http://x.com/a", "http://x.com/b", "http://x.com/c"]
+    # First occurrence wins - the duplicate from the sub-question query must
+    # not overwrite it.
+    assert result["sources"][1]["title"] == "B"
+
+
+def test_search_node_continues_after_one_query_fails(monkeypatch):
+    monkeypatch.setattr(graph, "TavilySearch", lambda **kwargs: object())
+
+    def fake_search(tool, query):
+        if query == "question qui echoue":
+            raise RuntimeError("network down")
+        return {"results": [{"title": "A", "url": "http://x.com/a", "content": "c"}]}
+
+    monkeypatch.setattr(graph, "_search", fake_search)
+
+    state = {"question": "question qui echoue", "sub_questions": ["question ok"]}
+    result = graph.search_node(state)
+
+    assert [s["url"] for s in result["sources"]] == ["http://x.com/a"]
+
+
+def test_writer_node_keeps_revision_count_at_zero_on_first_draft(monkeypatch):
+    class FakeResponse:
+        content = "premier rapport"
+
+    monkeypatch.setattr(graph, "_invoke", lambda llm, messages: FakeResponse())
+
+    state = {
+        "question": "Q",
+        "sources": [{"title": "t", "url": "http://x", "content": "c"}],
+        "draft_report": "",
+        "revision_count": 0,
+        "verification_issues": [],
+    }
+    result = graph.writer_node(state)
+
+    assert result["revision_count"] == 0
+    assert result["draft_report"] == "premier rapport"
+
+
+def test_writer_node_increments_revision_count_on_correction(monkeypatch):
+    class FakeResponse:
+        content = "rapport corrige"
+
+    monkeypatch.setattr(graph, "_invoke", lambda llm, messages: FakeResponse())
+
+    state = {
+        "question": "Q",
+        "sources": [{"title": "t", "url": "http://x", "content": "c"}],
+        "draft_report": "rapport precedent",
+        "revision_count": 0,
+        "verification_issues": ["un probleme"],
+    }
+    result = graph.writer_node(state)
+
+    assert result["revision_count"] == 1

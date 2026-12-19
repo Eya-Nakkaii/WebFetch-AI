@@ -29,6 +29,8 @@ export function buildMarkdownReport(result: AskResult): string {
     "",
     `Corrections : ${result.revision_count}`,
     "",
+    `Chiffres contrôlés (pourcentages) : ${result.numeric_checked_claims}`,
+    "",
     `Problèmes : ${result.verification_issues.length ? result.verification_issues.join(" ; ") : "aucun"}`,
     "",
   ].join("\n");

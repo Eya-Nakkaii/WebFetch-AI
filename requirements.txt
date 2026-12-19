@@ -10,3 +10,5 @@ langchain-groq
 langchain-tavily<0.2
 
 tenacity==9.2.1
+requests
+langfuse==5.3.0

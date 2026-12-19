@@ -14,6 +14,8 @@ export interface AskResult {
   verification_valid: boolean | null;
   verification_score: number | null;
   verification_issues: string[];
+  numeric_checked_claims: number;
+  numeric_issues: string[];
   revision_count: number;
 }
 

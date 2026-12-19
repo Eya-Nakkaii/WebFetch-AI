@@ -14,8 +14,10 @@ from config import (
     MAX_SUBQUESTIONS,
     TAVILY_API_KEY,
 )
-from retry_utils import groq_retry
+from fact_guard import check_numeric_grounding
+from retry_utils import groq_retry, tavily_retry
 from schemas import ResearchPlan, VerificationResult
+from tracing import traced
 
 
 class ResearchState(TypedDict):
@@ -28,6 +30,8 @@ class ResearchState(TypedDict):
     verification_valid: bool | None
     verification_score: float | None
     verification_issues: list[str]
+    numeric_checked_claims: int
+    numeric_issues: list[str]
     revision_count: int
 
 
@@ -51,7 +55,15 @@ def _llm() -> ChatGroq:
 
 @groq_retry()
 def _invoke_structured(llm: ChatGroq, schema: type, messages: list) -> object:
-    structured_llm = llm.with_structured_output(schema)
+    # ChatGroq's with_structured_output() defaults to method="function_calling"
+    # (forced tool-calling). Confirmed by reproducing the real failure: Groq
+    # rejected the request with "Tool choice is required, but model did not
+    # call a tool" on a long verification prompt - the model just answered in
+    # plain text instead of invoking the tool. method="json_schema" uses
+    # Groq's native structured-output mode (the same one the rest of this
+    # stack's sibling project, ResearchFlow AI, uses directly via the groq
+    # SDK) and did not reproduce the failure.
+    structured_llm = llm.with_structured_output(schema, method="json_schema")
     return structured_llm.invoke(messages)
 
 
@@ -62,6 +74,7 @@ def _invoke(llm: ChatGroq, messages: list):
 
 # ===================== 1. PLANNER =====================
 
+@traced("planner")
 def planner_node(state: ResearchState) -> dict:
     if not _needs_planning(state["question"]):
         print("Planner : question simple, pas de decomposition.")
@@ -94,6 +107,12 @@ def planner_node(state: ResearchState) -> dict:
 
 # ===================== 2. WEB SEARCH =====================
 
+@tavily_retry()
+def _search(tool: TavilySearch, query: str):
+    return tool.invoke({"query": query})
+
+
+@traced("search")
 def search_node(state: ResearchState) -> dict:
     print("\nRecherche web...")
     tool = TavilySearch(max_results=MAX_SOURCES_PER_QUERY, tavily_api_key=TAVILY_API_KEY)
@@ -103,7 +122,7 @@ def search_node(state: ResearchState) -> dict:
 
     for query in queries:
         try:
-            response = tool.invoke({"query": query})
+            response = _search(tool, query)
         except Exception as error:
             print(f"Recherche echouee pour '{query}' :", type(error).__name__)
             continue
@@ -137,6 +156,7 @@ def _build_context(sources: list[dict]) -> str:
     return "\n\n".join(parts)
 
 
+@traced("writer")
 def writer_node(state: ResearchState) -> dict:
     if not state["sources"]:
         return {
@@ -197,11 +217,12 @@ CRITIC_PROMPT = (
     "(liste de problemes courts, vide si aucun)."
 )
 
-# A long, multi-section report (several tables, cross-source comparisons)
-# can push Groq's structured-output parser past what it reliably returns
-# in one pass - confirmed by a real run that failed on BadRequestError
-# with the full prompt below. The second attempt asks for a much shorter
-# judgment instead of silently reporting "verification unavailable".
+# Kept as a defensive second attempt with a shorter ask, in case Groq
+# still rejects the first, more detailed prompt for an unrelated reason
+# (rate limiting, a transient parsing issue, etc). The specific failure
+# this project hit ("Tool choice is required, but model did not call a
+# tool") was actually caused by with_structured_output()'s default
+# method=... - fixed in _invoke_structured, not by this retry.
 CRITIC_RETRY_PROMPT = (
     "Tu es un verificateur rapide. Le rapport est-il globalement coherent "
     "avec les sources, sans erreur factuelle majeure ? Retourne uniquement "
@@ -212,6 +233,7 @@ CRITIC_RETRY_PROMPT = (
 MAX_VERIFICATION_ATTEMPTS = 2
 
 
+@traced("critic")
 def critic_node(state: ResearchState) -> dict:
     if not state["sources"]:
         return {
@@ -219,7 +241,12 @@ def critic_node(state: ResearchState) -> dict:
             "verification_valid": None,
             "verification_score": None,
             "verification_issues": [],
+            "numeric_checked_claims": 0,
+            "numeric_issues": [],
         }
+
+    numeric = check_numeric_grounding(state["draft_report"], state["sources"])
+    print(f"Supervision numerique : {numeric.checked_claims} controles, {len(numeric.issues)} erreurs")
 
     print("\nVerification du rapport...")
     context = _build_context(state["sources"])
@@ -238,22 +265,31 @@ def critic_node(state: ResearchState) -> dict:
                 VerificationResult,
                 [SystemMessage(content=system_prompt), HumanMessage(content=user_message)],
             )
-            print(f"Verification : valide={result.is_valid} score={result.score}")
+            final_valid = result.is_valid and not numeric.issues
+            issues = list(result.issues) + [f"[Controle numerique] {issue}" for issue in numeric.issues]
+            print(f"Verification : valide={final_valid} score={result.score}")
             return {
                 "verification_status": "completed",
-                "verification_valid": result.is_valid,
+                "verification_valid": final_valid,
                 "verification_score": result.score,
-                "verification_issues": result.issues,
+                "verification_issues": issues,
+                "numeric_checked_claims": numeric.checked_claims,
+                "numeric_issues": numeric.issues,
             }
         except Exception as error:
             last_error = error
-            print(f"Verification tentative {attempt}/{MAX_VERIFICATION_ATTEMPTS} echouee :", type(error).__name__)
+            print(
+                f"Verification tentative {attempt}/{MAX_VERIFICATION_ATTEMPTS} echouee : "
+                f"{type(error).__name__} : {str(error)[:500]}"
+            )
 
     return {
         "verification_status": "error",
         "verification_valid": None,
         "verification_score": None,
         "verification_issues": [f"Verification indisponible : {type(last_error).__name__}"],
+        "numeric_checked_claims": numeric.checked_claims,
+        "numeric_issues": numeric.issues,
     }
 
 

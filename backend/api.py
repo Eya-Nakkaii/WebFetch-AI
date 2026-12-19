@@ -45,6 +45,8 @@ def ask(request: AskRequest) -> dict:
         "verification_valid": None,
         "verification_score": None,
         "verification_issues": [],
+        "numeric_checked_claims": 0,
+        "numeric_issues": [],
         "revision_count": 0,
     }
 
