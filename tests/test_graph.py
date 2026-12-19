@@ -232,3 +232,48 @@ def test_writer_node_increments_revision_count_on_correction(monkeypatch):
     result = graph.writer_node(state)
 
     assert result["revision_count"] == 1
+
+
+def test_planner_node_skips_simple_questions_without_calling_the_llm(monkeypatch):
+    calls = {"count": 0}
+
+    def fail_if_called(llm, schema, messages):
+        calls["count"] += 1
+        raise AssertionError("should not be called for a simple question")
+
+    monkeypatch.setattr(graph, "_invoke_structured", fail_if_called)
+
+    state = {"question": "Quelle est la capitale de la France ?"}
+    result = graph.planner_node(state)
+
+    assert result == {"sub_questions": []}
+    assert calls["count"] == 0
+
+
+def test_planner_node_decomposes_a_complex_question(monkeypatch):
+    class FakePlan:
+        sub_questions = ["Sous-question A", "Sous-question B", "Sous-question C"]
+
+    monkeypatch.setattr(graph, "_llm", lambda: object())
+    monkeypatch.setattr(graph, "_invoke_structured", lambda llm, schema, messages: FakePlan())
+
+    state = {"question": "Compare les avantages et inconvenients de X et Y en detail."}
+    result = graph.planner_node(state)
+
+    # Truncated to MAX_SUBQUESTIONS even though the LLM returned more.
+    assert result["sub_questions"] == ["Sous-question A", "Sous-question B"]
+
+
+def test_planner_node_falls_back_to_no_subquestions_on_llm_failure(monkeypatch):
+    def always_fail(llm, schema, messages):
+        raise RuntimeError("Groq indisponible")
+
+    monkeypatch.setattr(graph, "_llm", lambda: object())
+    monkeypatch.setattr(graph, "_invoke_structured", always_fail)
+
+    state = {"question": "Compare les avantages et inconvenients de X et Y en detail."}
+    result = graph.planner_node(state)
+
+    # The planner is optional: a failure here must not crash the graph,
+    # it should just continue with no sub-questions.
+    assert result == {"sub_questions": []}

@@ -36,7 +36,7 @@ L'objectif : produire des rapports de recherche fiables, où chaque affirmation 
 | Backend | **FastAPI** | Expose `/ask` (et `/health`) |
 | Frontend | **React + TypeScript + Vite** | Interface "carnet de recherche" (CSS pur, sans framework UI) |
 | Rendu du rapport | `marked` + `DOMPurify` | Rendu Markdown sécurisé (le contenu web récupéré n'est jamais injecté comme HTML de confiance) |
-| Tests | **pytest** | 23 tests unitaires et d'intégration (API mockée, routage, vérification, supervision numérique) |
+| Tests | **pytest** | 30 tests unitaires et d'intégration (API mockée, routage, planificateur, vérification, supervision numérique) |
 | CI | **GitHub Actions** | Tests backend + lint/build frontend à chaque push |
 
 ### Pourquoi deux contrôles de vérification séparés ?
@@ -114,9 +114,26 @@ pytest tests/ -v
 
 Le rapport complet généré pour cette question inclut une analyse croisée des sources (tableau de divergences entre sources), une synthèse chronologique, et des recommandations — voir `screenshot_resultat_complet.png` pour le rapport entier.
 
-## 6. Limites connues
+## 6. Preuves de fiabilité concrètes (pas des affirmations)
 
-- Le contrôle déterministe (`fact_guard.py`) ne vérifie que les **pourcentages** cités — un nombre absolu inventé (ex. "1,2 milliard d'utilisateurs") n'est pas détecté par ce contrôle, seul le vérificateur LLM peut le signaler.
+Chaque point ci-dessous est reproductible avec `pytest tests/ -v` (30/30 verts) — aucun n'est une promesse non vérifiée.
+
+**a) `fact_guard.py` détecte réellement la réutilisation frauduleuse d'un chiffre.**
+Scénario testé (`test_reused_value_for_an_unrelated_claim_is_caught`) : un rapport cite "20 %" pour un premier fait réellement sourcé, puis réutilise le même "20 %" pour un second fait totalement différent et non sourcé. Une première version du contrôle (qui vérifiait juste "ce chiffre existe-t-il quelque part dans une source") laissait passer les deux. La version actuelle compare le contexte lexical autour de chaque occurrence et ne valide que la première : `checked_claims == 2, issues == 1`.
+
+**b) Un vrai bug a été trouvé, reproduit, corrigé, puis verrouillé par un test.**
+La vérification LLM échouait avec l'erreur Groq *"Tool choice is required, but model did not call a tool"*. Cause identifiée : `ChatGroq.with_structured_output()` utilise par défaut le mode tool-calling forcé, que le modèle n'honore pas toujours sur un prompt long. Corrigé en passant à `method="json_schema"`. Reproduit deux fois avant le correctif, confirmé deux fois après, et `test_invoke_structured_uses_json_schema_mode` empêche toute régression silencieuse si quelqu'un retire ce paramètre plus tard.
+
+**c) Le contrôle numérique a été calibré sur de vrais rapports générés, pas seulement sur des exemples inventés.**
+Testé en conditions réelles contre un rapport Groq authentique sur l'adoption de l'IA générative (6 à 11 pourcentages cités selon les runs) : la première version du contrôle a produit un faux positif sur une phrase qui *reformulait* un chiffre déjà validé ailleurs dans le même rapport, plutôt que d'inventer un fait. Compromis assumé et documenté dans le code (`fact_guard.py`, fonction `_claims_with_context`) : élargir le contexte réglait ce faux positif mais rouvrait exactement la faille du point (a). Le code garde donc la version la plus stricte des deux, au prix d'un signal "non validé" occasionnel sur une reformulation honnête plutôt que du risque inverse (laisser passer une fabrication). Documenté par un test dédié (`test_same_fact_restated_in_a_sentence_without_anchor_words`) qui encode explicitement ce compromis au lieu de le cacher.
+
+**d) La CI est verte sur GitHub, pas seulement en local.**
+Deux échecs réels de CI ont été corrigés avant d'y arriver : un conflit de versions de dépendances qui ne se reproduisait qu'avec un environnement vierge (figé via `pip freeze` depuis un environnement confirmé fonctionnel), et 4 tests qui passaient en local uniquement parce que ma machine avait une vraie clé Groq dans `.env` — corrigés en isolant complètement la construction du client LLM dans les tests concernés.
+
+## 7. Limites connues
+
+- Le contrôle déterministe (`fact_guard.py`) ne vérifie que les **pourcentages** cités (symbole `%` ou "pour cent" en chiffres) — un nombre absolu inventé (ex. "1,2 milliard d'utilisateurs") ou un pourcentage entièrement écrit en lettres ("soixante-dix pour cent") n'est pas détecté par ce contrôle ; seul le vérificateur LLM peut alors le signaler.
+- Comme expliqué au §6c, une reformulation honnête d'un chiffre déjà validé peut occasionnellement déclencher une correction inutile — compromis délibéré en faveur de la détection de fabrication plutôt que du silence.
 - Dépend de la disponibilité et des quotas des API Groq et Tavily.
 - Pas de persistance : l'historique des recherches est conservé uniquement côté navigateur, pour la session en cours.
-- Pas d'authentification ni de limitation de débit sur l'API — acceptable pour un usage local/démo, à ajouter avant toute exposition publique.
+- Pas d'authentification ni de limitation de débit sur l'API — acceptable pour un usage local/démo, à ajouter avant toute exposition publique. Une limite de longueur de question (2000 caractères) borne au moins le coût d'une seule requête.

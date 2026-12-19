@@ -1,8 +1,8 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from config import ALLOWED_ORIGINS
+from config import ALLOWED_ORIGINS, MAX_QUESTION_LENGTH
 from graph import graph
 
 app = FastAPI(
@@ -22,7 +22,7 @@ app.add_middleware(
 
 
 class AskRequest(BaseModel):
-    question: str
+    question: str = Field(max_length=MAX_QUESTION_LENGTH)
 
 
 @app.get("/health")
